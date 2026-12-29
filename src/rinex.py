@@ -7,7 +7,7 @@ Copyright (c) 2022 Tim Everett
 
 import numpy as np
 from copy import deepcopy
-from rtkcmn import uGNSS, rSIG, Eph, Geph, prn2sat, gpst2time, time2gpst, Obs, \
+from rtkcmn import uGNSS, Eph, Geph, prn2sat, gpst2time, time2gpst, Obs, \
                     epoch2time, timediff, timeadd, utc2gpst
 import rtkcmn as gn
 from ephemeris import satposs
@@ -22,11 +22,14 @@ class rnx_decode:
         self.gnss_tbl = {'G': uGNSS.GPS, 'E': uGNSS.GAL, 'R': uGNSS.GLO, 'J': uGNSS.QZS}
         self.sig_tbl = cfg.sig_tbl
         self.skip_sig_tbl = cfg.skip_sig_tbl
-        self.nf = 4
-        self.sigid = np.ones((uGNSS.GNSSMAX, rSIG.SIGMAX*3), dtype=int) * rSIG.NONE
-        self.typeid = np.ones((uGNSS.GNSSMAX, rSIG.SIGMAX*3), dtype=int) * rSIG.NONE
-        self.nsig = np.zeros((uGNSS.GNSSMAX), dtype=int)
-        self.nband = np.zeros((uGNSS.GNSSMAX), dtype=int)
+        # RINEX band number for each entry of the configuration's frequency
+        # table (L1/E1, L2, L5/E5a, E5b, G1, G2).
+        bands = ('1', '2', '5', '7', '1', '2')
+        self.slots = {}
+        for f, indices in enumerate((cfg.freq_ix0, cfg.freq_ix1)):
+            for sys, index in indices.items():
+                self.slots.setdefault(sys, {})[bands[index]] = f
+        self.columns = {}
         self.pos = np.array([0, 0, 0])
 
     def flt(self, u, c=-1):
@@ -192,6 +195,7 @@ class rnx_decode:
         return nav
 
     def decode_obsh(self, obsfile):
+        self.columns.clear()
         self.fobs = open(obsfile, 'rt')
         for line in self.fobs:
             if line[60:73] == 'END OF HEADER':
@@ -209,31 +213,54 @@ class rnx_decode:
                     sys = self.gnss_tbl[line[0]]
                 else:
                     continue
-                self.nsig[sys] = int(line[3:6])
-                s = line[7:7+4*13]
-                if self.nsig[sys] >= 14:
-                    line2 = self.fobs.readline()
-                    s += line2[7:7+4*13]
+                count = int(line[3:6])
+                types = line[7:59]
+                for _ in range(13, count, 13):
+                    types += self.fobs.readline()[7:59]
 
-                for k in range(self.nsig[sys]):
-                    sig = s[4*k:3+4*k]
-                    if sig[1:3] not in self.sig_tbl:
+                # Group by tracking code within each configured frequency.
+                # Unknown and excluded types still occupy a field in the file.
+                self.columns[sys] = [{} for _ in range(gn.MAX_NFREQ)]
+                for k in range(count):
+                    sig = types[4*k:4*k+3]
+                    if len(sig) != 3 or sig[0] not in 'CLDS':
                         continue
-                    if self.sig_tbl[sig[1:3]] in self.skip_sig_tbl[sys]:
+                    f = self.slots.get(sys, {}).get(sig[1])
+                    code = self.sig_tbl.get(sig[1:])
+                    if f is None or not code or code in self.skip_sig_tbl[sys]:
                         continue
-                    if sig[0] == 'C':
-                        self.typeid[sys][k] = 0
-                    elif sig[0] == 'L':
-                        self.typeid[sys][k] = 1
-                    elif sig[0] == 'S':
-                        self.typeid[sys][k] = 2
-                    elif sig[0] == 'D':
-                        self.typeid[sys][k] = 3
-                    else:
-                        continue
-                    self.sigid[sys][k] = self.sig_tbl[sig[1:3]]
-                self.nband[sys] = len(np.where(self.typeid[sys]==1)[0])
+                    fields = self.columns[sys][f].setdefault(sig[1:], {})
+                    fields[sig[0]] = 3 + 16*k
         return 0
+
+    @staticmethod
+    def signal_fields(line, signals):
+        """Pick one signal per satellite and band without mixing observables."""
+        best = {}
+        best_rank = ()
+        for columns in signals.values():
+            fields = {}
+            for kind, start in columns.items():
+                field = line[start:start+16]
+                if not field[:14].strip():
+                    continue
+                try:
+                    value = float(field[:14])
+                except ValueError:
+                    continue
+                fields[kind] = value, field[14:].ljust(2)
+            if not fields:
+                continue
+            # Prefer a usable phase, then pseudorange, then header order.
+            # Some receivers write zero instead of a blank observation.
+            rank = ('L' in fields and fields['L'][0] != 0,
+                    'C' in fields and fields['C'][0] != 0)
+            if all(rank):
+                return fields
+            if rank > best_rank:
+                best_rank = rank
+                best = fields
+        return best
 
     def decode_obs(self, nav, maxepoch):
         """decode RINEX Observation message from file """
@@ -277,35 +304,19 @@ class rnx_decode:
                 obs.sat[n] = prn2sat(sys, prn)
                 if obs.sat[n] == 0:
                     continue
-                nsig_max = (len(line) - 4 + 2) // 16
-                for i in range(self.nsig[sys]):
-                    if i >= nsig_max:
-                        break
-                    obs_ = line[16*i+4:16*i+17].strip()
-                    if obs_ == '' or self.sigid[sys][i] == 0:
-                        continue
-                    try:
-                        obsval = float(obs_)
-                    except:
-                        obsval = 0
-                    f = i // (self.nsig[sys] // self.nband[sys])
-                    if f >= gn.MAX_NFREQ:
-                        print('Obs file too complex, please use RTKCONV to remove unused signals')
-                        raise SystemExit
-                    if self.typeid[sys][i] == 0:  # code
-                        obs.P[n, f] = obsval
-                        Pstd = line[16*i+18]
-                        obs.Pstd[n, f] = int(Pstd) if Pstd != " " else 0
-                    elif self.typeid[sys][i] == 1:  # carrier
-                        obs.L[n, f] = float(obs_)
-                        lli = line[16*i+17]
-                        obs.lli[n, f] = int(lli) if lli != " " else 0
-                        Lstd = line[16*i+18]
-                        obs.Lstd[n, f] = int(Lstd) if Lstd != " " else 0
-                    elif self.typeid[sys][i] == 2:  # C/No
-                        obs.S[n, f] = obsval
-                    elif self.typeid[sys][i] == 3:  # Doppler
-                            obs.D[n, f] = obsval
+                for f, signals in enumerate(self.columns.get(sys, ())):
+                    for kind, (value, flags) in self.signal_fields(line, signals).items():
+                        if kind == 'C':
+                            obs.P[n, f] = value
+                            obs.Pstd[n, f] = int(flags[1]) if flags[1].isdigit() else 0
+                        elif kind == 'L':
+                            obs.L[n, f] = value
+                            obs.lli[n, f] = int(flags[0]) if flags[0].isdigit() else 0
+                            obs.Lstd[n, f] = int(flags[1]) if flags[1].isdigit() else 0
+                        elif kind == 'S':
+                            obs.S[n, f] = value
+                        elif kind == 'D':
+                            obs.D[n, f] = value
                 n += 1
             obs.P = obs.P[:n, :]
             obs.L = obs.L[:n, :]
